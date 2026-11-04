@@ -15,6 +15,10 @@ export type TargetCreatePayload =
   paths["/api/targets"]["post"]["requestBody"]["content"]["application/json"];
 export type CampaignItem =
   paths["/api/admin/campaigns"]["get"]["responses"]["200"]["content"]["application/json"][number];
+export type CreateCampaignPayload =
+  paths["/api/admin/campaigns"]["post"]["requestBody"]["content"]["application/json"];
+export type UpdateCampaignPayload =
+  paths["/api/admin/campaigns/{campaign_id}"]["put"]["requestBody"]["content"]["application/json"];
 export type CSVImportResult =
   paths["/api/targets/import"]["post"]["responses"]["200"]["content"]["application/json"];
 export type ClaimResult =
@@ -39,6 +43,20 @@ export function useCampaigns() {
   return useQuery<CampaignItem[], Error>({
     queryKey: ["campaigns"],
     queryFn: () => apiRequest<CampaignItem[]>("/api/admin/campaigns"),
+  });
+}
+
+export function useCreateCampaign() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: CreateCampaignPayload) =>
+      apiRequest<CampaignItem>("/api/admin/campaigns", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["campaigns"] });
+    },
   });
 }
 

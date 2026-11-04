@@ -17,6 +17,7 @@ import { useSession } from "../../api/auth";
 import styles from "./Admin.module.css";
 import { AdminAuditTab } from "./components/AdminAuditTab";
 import { AdminBrochuresTab } from "./components/AdminBrochuresTab";
+import { AdminCampaignsTab } from "./components/AdminCampaignsTab";
 import { AdminSystemTab } from "./components/AdminSystemTab";
 import { AdminTemplatesTab } from "./components/AdminTemplatesTab";
 import { AdminUsersTab } from "./components/AdminUsersTab";
@@ -26,7 +27,7 @@ export function Admin() {
   const currentUser = sessionQuery.data?.user;
 
   const [activeTab, setActiveTab] = useState<
-    "users" | "templates" | "brochures" | "audit" | "system"
+    "users" | "campaigns" | "templates" | "brochures" | "audit" | "system"
   >("users");
 
   const usersQuery = useAdminUsers();
@@ -66,6 +67,13 @@ export function Admin() {
             className={`${styles.tabButton} ${activeTab === "users" ? styles.activeTab : ""}`}
           >
             Users
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("campaigns")}
+            className={`${styles.tabButton} ${activeTab === "campaigns" ? styles.activeTab : ""}`}
+          >
+            Campaigns
           </button>
         <button
           type="button"
@@ -107,6 +115,8 @@ export function Admin() {
           resetUser2FA={resetUser2FA}
         />
       )}
+
+      {activeTab === "campaigns" && <AdminCampaignsTab />}
 
       {activeTab === "templates" && (
         <AdminTemplatesTab

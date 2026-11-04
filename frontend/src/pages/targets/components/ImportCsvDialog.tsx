@@ -17,7 +17,11 @@ export function ImportCsvDialog({ dialogRef, activeCampaignId }: ImportCsvDialog
 
   const handleImportSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!activeCampaignId || !csvFile) return;
+    if (!activeCampaignId) {
+      setImportError("No active campaign selected. Please create a campaign in Admin first.");
+      return;
+    }
+    if (!csvFile) return;
     setImportError(null);
     setImportReport(null);
     setImportWarnings([]);

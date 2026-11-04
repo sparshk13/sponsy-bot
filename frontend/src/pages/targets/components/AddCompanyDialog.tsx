@@ -20,7 +20,10 @@ export function AddCompanyDialog({ dialogRef, activeCampaignId }: AddCompanyDial
 
   const handleAddSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!activeCampaignId) return;
+    if (!activeCampaignId) {
+      setAddError("No active campaign selected. Please create a campaign in Admin first.");
+      return;
+    }
     setAddError(null);
 
     try {

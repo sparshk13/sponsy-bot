@@ -164,6 +164,12 @@ export function Targets() {
         </div>
       </div>
 
+      {campaignsQuery.data && campaignsQuery.data.length === 0 && (
+        <div style={{ padding: "var(--space-3) var(--space-4)", background: "var(--field)", borderRadius: "var(--radius)", border: "1px solid var(--border)", fontSize: "14px", color: "var(--ink-muted)" }}>
+          No campaigns found. An admin can create a campaign in <Link to="/admin" style={{ color: "var(--brand)", textDecoration: "underline" }}>Admin &gt; Campaigns</Link> to start tracking targets.
+        </div>
+      )}
+
       <div className={styles.filterCard}>
         <TargetsFilterBar
           campaigns={campaignsQuery.data}
