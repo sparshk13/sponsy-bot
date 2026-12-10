@@ -112,6 +112,7 @@ def update_user(
             detail="User not found.",
         )
 
+    revoke_sessions = False
     if req.is_active is not None:
         if not req.is_active and target_user.id == admin.id:
             raise HTTPException(
@@ -120,21 +121,14 @@ def update_user(
             )
         target_user.is_active = req.is_active
         if not req.is_active:
-            # Terminate active sessions for deactivated user
-            sessions = db.scalars(
-                select(SessionModel).where(SessionModel.user_id == target_user.id)
-            ).all()
-            for s in sessions:
-                db.delete(s)
+            revoke_sessions = True
 
     if req.password is not None:
         target_user.password_hash = hash_password(req.password)
-        # Terminate active sessions on password reset
-        sessions = db.scalars(
-            select(SessionModel).where(SessionModel.user_id == target_user.id)
-        ).all()
-        for s in sessions:
-            db.delete(s)
+        revoke_sessions = True
+
+    if revoke_sessions:
+        db.execute(delete(SessionModel).where(SessionModel.user_id == target_user.id))
 
     db.commit()
     db.refresh(target_user)
@@ -424,8 +418,14 @@ def upload_brochure(
 
     # SEC-17: sanitize original filename, generate random stored filename
     original_filename = pathlib.Path(file.filename or "brochure.pdf").name
-    # Disallow path-like traversal in original name
-    if "/" in original_filename or "\\" in original_filename or ".." in original_filename:
+    # Disallow path-like traversal, quotes, or control characters (header injection defense)
+    if (
+        "/" in original_filename
+        or "\\" in original_filename
+        or ".." in original_filename
+        or '"' in original_filename
+        or any(ord(ch) < 32 for ch in original_filename)
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid filename.",

@@ -2,7 +2,18 @@
 
 from datetime import date, datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _validate_http_url(v: str | None) -> str | None:
+    if v is None:
+        return None
+    cleaned = v.strip()
+    if not cleaned:
+        return None
+    if not cleaned.startswith(("https://", "http://")):
+        raise ValueError("URL must start with https:// or http://")
+    return cleaned
 
 
 class LoginRequest(BaseModel):
@@ -66,6 +77,11 @@ class CampaignCreate(BaseModel):
     credits_note: str | None = None
     calendar_link: str | None = None
 
+    @field_validator("calendar_link")
+    @classmethod
+    def check_calendar_link(cls, v: str | None) -> str | None:
+        return _validate_http_url(v)
+
 
 class CampaignUpdate(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=255)
@@ -76,6 +92,11 @@ class CampaignUpdate(BaseModel):
     goodies_note: str | None = None
     credits_note: str | None = None
     calendar_link: str | None = None
+
+    @field_validator("calendar_link")
+    @classmethod
+    def check_calendar_link(cls, v: str | None) -> str | None:
+        return _validate_http_url(v)
 
 
 class CampaignResponse(BaseModel):

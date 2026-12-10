@@ -71,28 +71,33 @@ def update_campaign(
     db: Session = Depends(get_db),
 ) -> Campaign:
     campaign = db.get(Campaign, campaign_id)
+
     if not campaign:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Campaign not found.",
         )
 
-    if req.name is not None:
-        campaign.name = req.name.strip()
-    if req.event_summary is not None:
-        campaign.event_summary = req.event_summary.strip()
-    if req.event_date is not None:
-        campaign.event_date = req.event_date
-    if req.audience_note is not None:
-        campaign.audience_note = req.audience_note.strip() if req.audience_note else None
-    if req.cash_target_inr is not None:
-        campaign.cash_target_inr = req.cash_target_inr
-    if req.goodies_note is not None:
-        campaign.goodies_note = req.goodies_note.strip() if req.goodies_note else None
-    if req.credits_note is not None:
-        campaign.credits_note = req.credits_note.strip() if req.credits_note else None
-    if req.calendar_link is not None:
-        campaign.calendar_link = req.calendar_link.strip() if req.calendar_link else None
+    # Fields that should be updated only when supplied.
+    fields = {
+        "name",
+        "event_summary",
+        "event_date",
+        "audience_note",
+        "cash_target_inr",
+        "goodies_note",
+        "credits_note",
+        "calendar_link",
+    }
+
+    for field in req.model_fields_set & fields:
+        value = getattr(req, field)
+
+        # Normalize string values.
+        if isinstance(value, str):
+            value = value.strip()
+
+        setattr(campaign, field, value)
 
     db.commit()
     db.refresh(campaign)
@@ -105,4 +110,5 @@ def update_campaign(
         str(campaign.id),
         f"Updated campaign {campaign.name}",
     )
+
     return campaign

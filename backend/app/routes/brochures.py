@@ -35,10 +35,11 @@ def download_brochure(
             detail="Brochure file missing on disk.",
         )
 
-    # SEC-17: served with Content-Disposition: attachment
+    # SEC-17: served with Content-Disposition: attachment (sanitize filename)
+    safe_name = brochure.filename.replace('"', "").replace("\r", "").replace("\n", "")
     return FileResponse(
         path=filepath,
         media_type="application/pdf",
-        filename=brochure.filename,
-        headers={"Content-Disposition": f'attachment; filename="{brochure.filename}"'},
+        filename=safe_name or "brochure.pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name or "brochure.pdf"}"'},
     )

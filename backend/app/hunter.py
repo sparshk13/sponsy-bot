@@ -35,11 +35,12 @@ def search_hunter_domain(
         "api_key": settings.hunter_api_key,
     }
 
+    timeout = httpx.Timeout(10.0, connect=5.0)
     try:
         if client is not None:
-            response = client.get(HUNTER_API_URL, params=params, timeout=10.0)
+            response = client.get(HUNTER_API_URL, params=params, timeout=timeout)
         else:
-            with httpx.Client(timeout=10.0) as http_client:  # SEC-18: 10s timeout
+            with httpx.Client(timeout=timeout) as http_client:  # SEC-18: 10s timeout
                 response = http_client.get(HUNTER_API_URL, params=params)
 
         if response.status_code == 429:

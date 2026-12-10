@@ -1,14 +1,17 @@
 """LangGraph Graph A for preparation, drafting, validation, and interrupt (R4, R5)."""
 
+import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal, TypedDict
 
+import httpx
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.audit import log_audit
 from app.config import settings
@@ -18,6 +21,8 @@ from app.followup import compute_next_followup_at, get_followup_delay_days
 from app.llm import llm_client
 from app.models import Brochure, CompanyFact, Contact, Message, Target, Template
 from app.research import run_research
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -57,7 +62,14 @@ def _research_node(state: GraphAState) -> GraphAState:
     with _get_db_session() as db:
         target = db.get(Target, state["target_id"])
         if target:
-            run_research(db, target, force_refresh=False)
+            try:
+                run_research(db, target, force_refresh=False)
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "Research HTTP fallback for target %s: %s",
+                    target.id,
+                    type(exc).__name__,
+                )
     return state
 
 
@@ -72,22 +84,55 @@ def _recommend_node(state: GraphAState) -> GraphAState:
     return state
 
 
+def _get_active_contact(db: Any, company_id: int) -> Contact | None:
+    return db.scalar(
+        select(Contact).where(
+            Contact.company_id == company_id,
+            Contact.email.isnot(None),
+            Contact.is_valid.is_(True),
+        )
+    )
+
+
+def _load_verified_facts(db: Any, company_id: int) -> list[dict[str, Any]]:
+    facts = db.scalars(
+        select(CompanyFact).where(
+            CompanyFact.company_id == company_id,
+            CompanyFact.status == "verified",
+        )
+    ).all()
+    return [
+        {
+            "id": f.id,
+            "kind": f.kind,
+            "claim": f.claim,
+            "evidence_quote": f.evidence_quote,
+            "status": f.status,
+        }
+        for f in facts
+    ]
+
+
+def _campaign_info_dict(campaign: Any) -> dict[str, str]:
+    return {
+        "name": campaign.name,
+        "event_summary": campaign.event_summary,
+        "event_date": str(campaign.event_date) if campaign.event_date else "",
+        "audience_note": campaign.audience_note or "",
+        "cash_target": str(campaign.cash_target_inr or ""),
+        "goodies_note": campaign.goodies_note or "",
+        "credits_note": campaign.credits_note or "",
+        "calendar_link": campaign.calendar_link or "",
+    }
+
+
 def _find_contact_node(state: GraphAState) -> GraphAState:
     with _get_db_session() as db:
         target = db.get(Target, state["target_id"])
         if not target:
             return state
-        contact = db.scalar(
-            select(Contact).where(
-                Contact.company_id == target.company_id,
-                Contact.email.isnot(None),
-                Contact.is_valid.is_(True),
-            )
-        )
-        if not contact or not contact.email:
-            state["needs_contact"] = True
-        else:
-            state["needs_contact"] = False
+        contact = _get_active_contact(db, target.company_id)
+        state["needs_contact"] = not bool(contact and contact.email)
     return state
 
 
@@ -101,41 +146,9 @@ def _draft_node(state: GraphAState) -> GraphAState:
             return state
         campaign = target.campaign
         company = target.company
-        contact = db.scalar(
-            select(Contact).where(
-                Contact.company_id == target.company_id,
-                Contact.email.isnot(None),
-                Contact.is_valid.is_(True),
-            )
-        )
-
-        facts = db.scalars(
-            select(CompanyFact).where(
-                CompanyFact.company_id == target.company_id,
-                CompanyFact.status == "verified",
-            )
-        ).all()
-        facts_data = [
-            {
-                "id": f.id,
-                "kind": f.kind,
-                "claim": f.claim,
-                "evidence_quote": f.evidence_quote,
-                "status": f.status,
-            }
-            for f in facts
-        ]
-
-        campaign_info = {
-            "name": campaign.name,
-            "event_summary": campaign.event_summary,
-            "event_date": str(campaign.event_date) if campaign.event_date else "",
-            "audience_note": campaign.audience_note or "",
-            "cash_target": str(campaign.cash_target_inr or ""),
-            "goodies_note": campaign.goodies_note or "",
-            "credits_note": campaign.credits_note or "",
-            "calendar_link": campaign.calendar_link or "",
-        }
+        contact = _get_active_contact(db, target.company_id)
+        facts_data = _load_verified_facts(db, target.company_id)
+        campaign_info = _campaign_info_dict(campaign)
 
         # Retrieve existing draft bodies in campaign for similarity comparison
         other_drafts = db.scalars(
@@ -188,6 +201,7 @@ def _draft_node(state: GraphAState) -> GraphAState:
                 contact_name=contact.name if contact else None,
                 sender_name="Outreach Organizer",
                 sender_club="Student Tech Club",
+                template_body=template_body,
             )
             val = validate_draft(
                 subject=plan_and_draft.subject,
@@ -280,7 +294,8 @@ _checkpointer_instance: SqliteSaver | None = None
 def get_checkpointer(db_path: str = "checkpoints.db") -> SqliteSaver:
     global _checkpointer_instance
     if _checkpointer_instance is None:
-        conn = sqlite3.connect(db_path, check_same_thread=False)
+        conn = sqlite3.connect(db_path, check_same_thread=False, timeout=15.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
         saver = SqliteSaver(conn)
         saver.setup()
         _checkpointer_instance = saver
@@ -379,13 +394,7 @@ def _handle_reply_node(state: GraphBState) -> GraphBState:
 
         if classification == "interested":
             target.status = "interested"
-            contact = db.scalar(
-                select(Contact).where(
-                    Contact.company_id == target.company_id,
-                    Contact.is_valid.is_(True),
-                    Contact.email.isnot(None),
-                )
-            )
+            contact = _get_active_contact(db, target.company_id)
 
             existing_draft = db.scalar(
                 select(Message).where(
@@ -466,42 +475,10 @@ def _handle_followup_due_node(state: GraphBState) -> GraphBState:
         if existing_draft:
             return state
 
-        contact = db.scalar(
-            select(Contact).where(
-                Contact.company_id == target.company_id,
-                Contact.is_valid.is_(True),
-                Contact.email.isnot(None),
-            )
-        )
-
-        facts = db.scalars(
-            select(CompanyFact).where(
-                CompanyFact.company_id == target.company_id,
-                CompanyFact.status == "verified",
-            )
-        ).all()
-        facts_data = [
-            {
-                "id": f.id,
-                "kind": f.kind,
-                "claim": f.claim,
-                "evidence_quote": f.evidence_quote,
-                "status": f.status,
-            }
-            for f in facts
-        ]
-
+        contact = _get_active_contact(db, target.company_id)
+        facts_data = _load_verified_facts(db, target.company_id)
         campaign = target.campaign
-        campaign_info = {
-            "name": campaign.name,
-            "event_summary": campaign.event_summary,
-            "event_date": str(campaign.event_date) if campaign.event_date else "",
-            "audience_note": campaign.audience_note or "",
-            "cash_target": str(campaign.cash_target_inr or ""),
-            "goodies_note": campaign.goodies_note or "",
-            "credits_note": campaign.credits_note or "",
-            "calendar_link": campaign.calendar_link or "",
-        }
+        campaign_info = _campaign_info_dict(campaign)
 
         sent_messages = db.scalars(
             select(Message)
@@ -547,6 +524,21 @@ def _handle_followup_due_node(state: GraphBState) -> GraphBState:
                 followup_number=followup_num,
                 previous_messages=prev_list,
             )
+            val = validate_draft(
+                subject=followup_draft.subject,
+                body=followup_draft.body,
+                facts_used=followup_draft.facts_used,
+                campaign_data=campaign_info,
+                company_name=target.company.name,
+                verified_facts=facts_data,
+                kind="followup",
+            )
+            if not val.is_valid:
+                logger.warning(
+                    "Follow-up draft for target %s has validation warnings: %s",
+                    target.id,
+                    "; ".join(val.errors),
+                )
 
         new_msg = Message(
             target_id=target.id,
@@ -571,7 +563,11 @@ def _handle_followup_due_node(state: GraphBState) -> GraphBState:
             None,
             f"Created follow-up #{followup_num} draft for target {target.id}",
         )
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            logger.info("Skipped duplicate follow-up draft for target %s", target.id)
     return state
 
 

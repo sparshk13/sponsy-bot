@@ -43,12 +43,13 @@ def verify_password(password: str, password_hash: str) -> bool:
 
 
 def get_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    if request.client:
-        return request.client.host
-    return "127.0.0.1"
+    peer_ip = request.client.host if request.client else "127.0.0.1"
+    trusted = {p.strip() for p in settings.trusted_proxies.split(",") if p.strip()}
+    if peer_ip in trusted or peer_ip.startswith(("127.", "10.", "172.", "192.168.", "::1")):
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return peer_ip
 
 
 def check_login_throttle(db: Session, email: str, ip: str) -> bool:

@@ -1,7 +1,8 @@
 """Email safety guard checking all 8 invariant conditions before sending (SEC-19)."""
 
+import hmac
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -10,6 +11,8 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.drafting import compute_approved_hash
 from app.models import Contact, Message, SettingsState, Suppression, Target
+
+PER_DOMAIN_HOURLY_CAP = 5
 
 
 @dataclass
@@ -62,7 +65,7 @@ def check_send_guard(db: Session, message_id: int, now: datetime | None = None) 
 
     recipient = contact.email.strip().lower()
     expected_hash = compute_approved_hash(recipient, message.subject, message.body)
-    if not message.approved_hash or message.approved_hash != expected_hash:
+    if not message.approved_hash or not hmac.compare_digest(message.approved_hash, expected_hash):
         return GuardResult(
             allowed=False,
             reason="Message content does not match approved hash (approval voided)",
@@ -125,5 +128,30 @@ def check_send_guard(db: Session, message_id: int, now: datetime | None = None) 
             allowed=False,
             reason=f"Daily send cap ({settings.daily_send_cap}) reached for today",
         )
+
+    # 9. Per-domain hourly rate limit to protect sender reputation
+    if recipient_domain:
+        one_hour_ago = current_time - timedelta(hours=1)
+        domain_sent_1h = (
+            db.scalar(
+                select(func.count(Message.id))
+                .join(Contact, Message.contact_id == Contact.id)
+                .where(
+                    Message.direction == "out",
+                    Message.status == "sent",
+                    Message.sent_at >= one_hour_ago,
+                    func.lower(Contact.email).like(f"%@{recipient_domain}"),
+                )
+            )
+            or 0
+        )
+        if domain_sent_1h >= PER_DOMAIN_HOURLY_CAP:
+            return GuardResult(
+                allowed=False,
+                reason=(
+                    f"Per-domain hourly cap ({PER_DOMAIN_HOURLY_CAP}) "
+                    f"reached for {recipient_domain}"
+                ),
+            )
 
     return GuardResult(allowed=True, reason=None)

@@ -42,6 +42,16 @@ router = APIRouter(prefix="/api", tags=["auth"])
 
 # In-memory storage for pending 2FA authentication attempts: pending_token -> (user_id, timestamp)
 PENDING_2FA_LOGINS: dict[str, tuple[int, float]] = {}
+PENDING_2FA_TTL_SECONDS = 300
+
+
+def _prune_pending_2fa() -> None:
+    now = time.time()
+    expired = [
+        k for k, (_, ts) in PENDING_2FA_LOGINS.items() if (now - ts) > PENDING_2FA_TTL_SECONDS
+    ]
+    for k in expired:
+        del PENDING_2FA_LOGINS[k]
 
 
 @router.post("/login", response_model=LoginResponse, response_model_exclude_none=True)
@@ -74,6 +84,7 @@ def login(
 
     # SEC-40: When 2FA is enabled or in production, enforce second step before issuing session
     if user.totp_enabled:
+        _prune_pending_2fa()
         pending_token = secrets.token_urlsafe(32)
         PENDING_2FA_LOGINS[pending_token] = (user.id, time.time())
         return LoginResponse(
@@ -105,8 +116,9 @@ def login_with_code(
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     ip = get_client_ip(request)
+    _prune_pending_2fa()
     entry = PENDING_2FA_LOGINS.get(req.pending_token)
-    if not entry or (time.time() - entry[1]) > 300:
+    if not entry:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication session expired. Please log in again.",
@@ -170,6 +182,11 @@ def setup_two_factor(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TwoFactorSetupResponse:
+    if user.totp_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Two-factor authentication is already enabled.",
+        )
     secret = pyotp.random_base32()
     totp = pyotp.TOTP(secret)
     otpauth_url = totp.provisioning_uri(name=user.email, issuer_name="Sponsy Bot")

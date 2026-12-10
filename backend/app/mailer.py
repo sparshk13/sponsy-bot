@@ -3,12 +3,12 @@
 import email
 import imaplib
 import logging
-import os
 import smtplib
 import ssl
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -65,13 +65,13 @@ def parse_email_message(msg: Any) -> ParsedEmail:
             body = payload.decode(charset, errors="replace")
 
     return ParsedEmail(
-        message_id_header=msg_id.strip() if msg_id else None,
-        in_reply_to=in_reply_to.strip() if in_reply_to else None,
+        message_id_header=msg_id.strip()[:255] if msg_id else None,
+        in_reply_to=in_reply_to.strip()[:255] if in_reply_to else None,
         references=references,
-        sender=sender.strip(),
-        recipient=recipient.strip() if recipient else None,
-        subject=subject.strip(),
-        body=body.strip(),
+        sender=sender.strip()[:255],
+        recipient=recipient.strip()[:255] if recipient else None,
+        subject=subject.strip()[:500],
+        body=body.strip()[:50_000],
         headers=headers,
     )
 
@@ -96,7 +96,7 @@ def fetch_unseen_emails(imap_client: Any | None = None) -> list[ParsedEmail]:
 
     try:
         with imaplib.IMAP4_SSL(
-            settings.imap_host, settings.imap_port, ssl_context=context
+            settings.imap_host, settings.imap_port, ssl_context=context, timeout=15
         ) as client:
             client.login(settings.imap_user, settings.imap_password)
             client.select("INBOX")
@@ -164,33 +164,34 @@ def send_message(
         return False
 
     recipient = contact.email.strip().lower()
+    subject_str = message.subject or ""
+    body_str = message.body or ""
 
     # 2. Prevent header injection: reject CR/LF in recipient or subject (SEC-21)
     if "\r" in recipient or "\n" in recipient:
         raise ValueError("Header injection detected: CR/LF in recipient address")
-    if "\r" in message.subject or "\n" in message.subject:
+    if "\r" in subject_str or "\n" in subject_str:
         raise ValueError("Header injection detected: CR/LF in subject line")
 
     # 3. Construct plain-text email with EmailMessage (SEC-21, SEC-22)
     email_msg = EmailMessage()
     email_msg["From"] = settings.smtp_from
     email_msg["To"] = recipient
-    email_msg["Subject"] = message.subject
+    email_msg["Subject"] = subject_str
     msg_id = make_msgid(domain=settings.smtp_from.split("@")[-1])
     email_msg["Message-ID"] = msg_id
     email_msg["Date"] = formatdate(current_time.timestamp(), localtime=False)
-    email_msg.set_content(message.body)
+    email_msg.set_content(body_str)
 
     # Attach brochure if present (Phase 8, G5)
     if message.attachment_id:
         brochure = db.get(Brochure, message.attachment_id)
         if brochure:
-            brochure_path = os.path.join(settings.brochures_upload_dir, brochure.stored_name)
-            if os.path.exists(brochure_path):
-                with open(brochure_path, "rb") as bf:
-                    file_data = bf.read()
+            base_dir = Path(settings.brochures_upload_dir).resolve()
+            brochure_path = (base_dir / brochure.stored_name).resolve()
+            if brochure_path.is_relative_to(base_dir) and brochure_path.is_file():
                 email_msg.add_attachment(
-                    file_data,
+                    brochure_path.read_bytes(),
                     maintype="application",
                     subtype="pdf",
                     filename=brochure.filename,
@@ -237,7 +238,10 @@ def send_message(
     # Invoke Graph B: handle_event (sent) per ARCHITECTURE.md line 117
     from app.graph import handle_graph_b_event
 
-    handle_graph_b_event("sent", target.id, message_id=message.id, now=current_time)
+    try:
+        handle_graph_b_event("sent", target.id, message_id=message.id, now=current_time)
+    except Exception as exc:
+        logger.error("Graph B sent handler failed for target %s: %s", target.id, type(exc).__name__)
 
     logger.info("Message %s successfully sent to %s", message_id, mask_email(recipient))
     return True

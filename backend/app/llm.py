@@ -1,13 +1,19 @@
 """Gemini model client, schemas, and prompts enforcing SEC-24, SEC-25, and PROMPTS.md."""
 
+import logging
 import re
-from typing import Any, Literal
+import secrets
+import time
+from typing import Any, Literal, TypeVar
 
 from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel, Field, ValidationError
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
+TModel = TypeVar("TModel", bound=BaseModel)
 
 
 def strip_pii(text: str) -> str:
@@ -69,10 +75,55 @@ class FollowUp(BaseModel):
 class GeminiClient:
     """Client for Google Gemini with structured Pydantic output (SEC-25, PROMPTS.md)."""
 
+    def __init__(self) -> None:
+        self._client: genai.Client | None = None
+        self._client_key: str = ""
+
     def _get_client(self) -> genai.Client | None:
         if not settings.gemini_api_key:
             return None
-        return genai.Client(api_key=settings.gemini_api_key)
+        if self._client is None or self._client_key != settings.gemini_api_key:
+            self._client = genai.Client(
+                api_key=settings.gemini_api_key,
+                http_options=types.HttpOptions(timeout=30_000),
+            )
+            self._client_key = settings.gemini_api_key
+        return self._client
+
+    def _call_structured(
+        self,
+        client: genai.Client,
+        model_name: str,
+        prompt: str,
+        config: types.GenerateContentConfig,
+        schema_cls: type[TModel],
+    ) -> TModel | None:
+        """Execute structured Gemini call with bounded 429/5xx backoff and schema retry."""
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                if response.parsed and isinstance(response.parsed, schema_cls):
+                    return response.parsed
+                if response.text:
+                    return schema_cls.model_validate_json(response.text)
+            except errors.APIError as exc:
+                status_code = getattr(exc, "code", None)
+                if status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    delay = (2**attempt) + (secrets.randbelow(500) / 1000.0)
+                    time.sleep(delay)
+                    continue
+                logger.warning("Gemini APIError (%s) on attempt %s", status_code, attempt + 1)
+                if attempt >= 1:
+                    break
+            except (ValueError, ValidationError) as exc:
+                logger.warning("Gemini schema parse failed: %s", type(exc).__name__)
+                if attempt >= 1:
+                    break
+        return None
 
     def extract_facts(
         self,
@@ -115,22 +166,9 @@ class GeminiClient:
             response_schema=FactBatch,
         )
 
-        # Retry once on off-schema output (SEC-25)
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=settings.gemini_model,
-                    contents=prompt,
-                    config=config,
-                )
-                if response.parsed and isinstance(response.parsed, FactBatch):
-                    return response.parsed
-                if response.text:
-                    return FactBatch.model_validate_json(response.text)
-            except (errors.APIError, ValueError, ValidationError):
-                if attempt == 1:
-                    break
-        return FactBatch()
+        # Retry on off-schema or transient 429/5xx (BUD-03, SEC-25)
+        parsed = self._call_structured(client, settings.gemini_model, prompt, config, FactBatch)
+        return parsed if parsed is not None else FactBatch()
 
     def recommend_ask(
         self,
@@ -188,20 +226,11 @@ class GeminiClient:
             response_schema=RecommendationResult,
         )
 
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=settings.gemini_model,
-                    contents=prompt,
-                    config=config,
-                )
-                if response.parsed and isinstance(response.parsed, RecommendationResult):
-                    return response.parsed
-                if response.text:
-                    return RecommendationResult.model_validate_json(response.text)
-            except (errors.APIError, ValueError, ValidationError):
-                if attempt == 1:
-                    break
+        parsed = self._call_structured(
+            client, settings.gemini_model, prompt, config, RecommendationResult
+        )
+        if parsed is not None:
+            return parsed
 
         return RecommendationResult(
             tier="cash",
@@ -310,20 +339,9 @@ class GeminiClient:
             response_schema=PlanAndDraft,
         )
 
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=settings.gemini_model,
-                    contents=prompt,
-                    config=config,
-                )
-                if response.parsed and isinstance(response.parsed, PlanAndDraft):
-                    return response.parsed
-                if response.text:
-                    return PlanAndDraft.model_validate_json(response.text)
-            except (errors.APIError, ValueError, ValidationError):
-                if attempt == 1:
-                    break
+        parsed = self._call_structured(client, settings.gemini_model, prompt, config, PlanAndDraft)
+        if parsed is not None:
+            return parsed
 
         return PlanAndDraft(
             tier="cash",
@@ -408,20 +426,9 @@ class GeminiClient:
 
         model_name = settings.gemini_model_light or settings.gemini_model
 
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=config,
-                )
-                if response.parsed and isinstance(response.parsed, ReplyAnalysis):
-                    return response.parsed
-                if response.text:
-                    return ReplyAnalysis.model_validate_json(response.text)
-            except (errors.APIError, ValueError, ValidationError):
-                if attempt == 1:
-                    break
+        parsed = self._call_structured(client, model_name, prompt, config, ReplyAnalysis)
+        if parsed is not None:
+            return parsed
 
         return ReplyAnalysis(
             classification="other",
@@ -539,20 +546,9 @@ class GeminiClient:
             response_schema=FollowUp,
         )
 
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=settings.gemini_model,
-                    contents=prompt,
-                    config=config,
-                )
-                if response.parsed and isinstance(response.parsed, FollowUp):
-                    return response.parsed
-                if response.text:
-                    return FollowUp.model_validate_json(response.text)
-            except (errors.APIError, ValueError, ValidationError):
-                if attempt == 1:
-                    break
+        parsed = self._call_structured(client, settings.gemini_model, prompt, config, FollowUp)
+        if parsed is not None:
+            return parsed
 
         return default_followup
 

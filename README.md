@@ -17,6 +17,71 @@ Sponsy Bot is an internal sponsor outreach and relationship tracking tool for st
 3. Plain-text outreach: Outgoing messages use plain text with honest sender identity, no tracking pixels, and a mandatory one-line opt-out sentence.
 4. Security: Denial by default on all API routes, CSRF token validation on every mutation, argon2id password hashing, TOTP two-factor authentication in production, Host header verification, and per-IP rate limits.
 
+## Project Structure
+
+The project follows the standard, clean monorepo architecture for full-stack applications:
+
+```text
+sponsy-bot/
+├── backend/                  # Python FastAPI Backend
+│   ├── app/                  # Application source code
+│   │   ├── routes/           # REST API endpoints (auth, targets, campaigns, etc.)
+│   │   ├── models.py         # SQLAlchemy database models
+│   │   ├── schemas.py        # Pydantic request & response models
+│   │   ├── config.py         # App configuration & environment settings
+│   │   ├── db.py             # Database engine & session management
+│   │   ├── security.py       # Security middleware (CSP, CSRF, rate limits)
+│   │   ├── auth.py           # Authentication & password hashing (Argon2id)
+│   │   ├── guard.py          # 8-invariant email dispatch safety guard
+│   │   ├── mailer.py         # SMTP sender & IMAP poller
+│   │   ├── search.py         # Web search client (Tavily)
+│   │   ├── llm.py            # AI model client (Gemini)
+│   │   ├── research.py       # Fact extraction & verification pipeline
+│   │   ├── drafting.py       # Personalized draft generator & validator
+│   │   ├── classifier.py     # Inbound email reply classifier
+│   │   ├── followup.py       # Follow-up scheduling & business day math
+│   │   ├── hunter.py         # Contact discovery client (Hunter.io)
+│   │   ├── budget.py         # Rate limiter & daily/monthly budget counters
+│   │   ├── audit.py          # Append-only audit logger
+│   │   └── main.py           # FastAPI entrypoint & router assembly
+│   ├── alembic/              # Database schema migrations
+│   ├── tests/                # Automated pytest test suites (121 tests)
+│   ├── Dockerfile            # Multi-stage production container build
+│   └── requirements.txt      # Pinned Python dependencies
+│
+├── frontend/                 # React 19 + TypeScript Frontend (Vite)
+│   ├── src/
+│   │   ├── api/              # TanStack Query API hooks & client
+│   │   ├── components/       # Reusable UI components (Shell, navigation, modals)
+│   │   ├── pages/            # Page views (Today, Targets, Queue, Inbox, Admin, etc.)
+│   │   ├── styles/           # Design tokens (tokens.css) & base CSS
+│   │   ├── test/             # Vitest frontend test suites (33 tests)
+│   │   ├── App.tsx           # Router & top-level layout
+│   │   └── main.tsx          # Application entrypoint
+│   ├── package.json          # Frontend dependencies & npm scripts
+│   └── vite.config.ts        # Vite build configuration
+│
+├── deploy/                   # Production deployment runbooks & automation
+│   ├── backup.sh             # Nightly age-encrypted database backup
+│   ├── restore.sh            # Disaster recovery database restore
+│   ├── update.sh             # Zero-downtime container update script
+│   └── README.md             # Production operations runbook
+│
+├── scripts/                  # Administrative & utility scripts
+│   ├── create_admin.py       # Bootstrap administrator user
+│   ├── clean_data.py         # Clean reset of all database records
+│   ├── entrypoint.sh         # Production container boot script
+│   └── ai_tells_scan.py      # Code quality & anti-slop scanner
+│
+├── docs/                     # Specifications, architecture & design documentation
+├── compose.yaml              # Local development multi-container orchestration
+├── compose.prod.yaml         # Production multi-container orchestration
+├── Caddyfile                 # Development reverse proxy & automatic TLS
+├── Caddyfile.prod            # Production reverse proxy configuration
+├── .env.example              # Environment variables template
+└── README.md                 # Project overview and setup guide
+```
+
 ## Local Development Setup
 
 ### Prerequisites
@@ -36,7 +101,7 @@ docker compose up -d postgres caddy
 Copy the example environment file and fill in required values:
 
 ```bash
-cp backend/.env.example backend/.env
+cp .env.example .env
 ```
 
 Create a virtual environment and install backend dependencies:
@@ -57,14 +122,7 @@ alembic upgrade head
 Create your administrator account:
 
 ```bash
-python scripts/create_admin.py admin@example.com "Admin User" "YourSecurePassword123"
-```
-
-Alternatively, to explore the platform with populated demo campaigns, companies, and drafts:
-
-```bash
-python scripts/seed_demo.py
-# Demo sign-in: admin@example.com / Password12345!
+python ../scripts/create_admin.py --email admin@example.com --name "Admin User" --password "YourSecurePassword123"
 ```
 
 Start the FastAPI backend server:

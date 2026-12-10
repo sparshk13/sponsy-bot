@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user, verify_csrf
 from app.db import get_db
 from app.drafting import compute_approved_hash
+from app.mailer import mask_email
 from app.models import AuditLog, Contact, Message, Target, User, utc_now
 
 router = APIRouter(prefix="/api/messages", tags=["messages"])
@@ -178,6 +179,12 @@ def update_message(
 
     _verify_message_ownership(message, user)
 
+    if message.status in ("sent", "discarded"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot edit message with status '{message.status}'.",
+        )
+
     was_approved = message.status == "approved"
     message.subject = req.subject.strip()
     message.body = req.body.strip()
@@ -220,11 +227,17 @@ def approve_message(
     db: Session = Depends(get_db),
 ) -> MessageResponse:
     """SEC-20: Exactly one route approves a message, recording user, time, and hash."""
-    message = db.get(Message, message_id)
+    message = db.scalar(select(Message).where(Message.id == message_id).with_for_update())
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found.")
 
     _verify_message_ownership(message, user)
+
+    if message.status in ("sent", "discarded"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot approve message with status '{message.status}'.",
+        )
 
     if not message.subject or not message.subject.strip():
         raise HTTPException(
@@ -275,7 +288,7 @@ def approve_message(
         "approve_message",
         "messages",
         str(message.id),
-        f"Approved message for target {message.target_id} to {recipient_email}.",
+        f"Approved message for target {message.target_id} to {mask_email(recipient_email)}.",
     )
 
     db.commit()
@@ -297,6 +310,12 @@ def discard_message(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found.")
 
     _verify_message_ownership(message, user)
+
+    if message.status == "sent":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot discard an already sent message.",
+        )
 
     message.status = "discarded"
     _log_audit(
@@ -401,6 +420,19 @@ def convert_suggested_reply(
     subject_to_use = req.subject or (
         f"Re: {incoming.subject}" if incoming.subject else "Sponsorship discussion"
     )
+
+    existing_inflight = db.scalar(
+        select(Message).where(
+            Message.target_id == incoming.target_id,
+            Message.direction == "out",
+            Message.status.in_(["draft", "approved"]),
+        )
+    )
+    if existing_inflight:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active draft or approved message already exists for this target.",
+        )
 
     draft = Message(
         target_id=incoming.target_id,

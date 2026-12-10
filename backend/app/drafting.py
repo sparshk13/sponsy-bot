@@ -2,6 +2,7 @@
 
 import difflib
 import hashlib
+import json
 import re
 from typing import Any
 
@@ -14,9 +15,17 @@ class ValidationResult(BaseModel):
 
 
 def compute_approved_hash(recipient: str, subject: str, body: str) -> str:
-    """SEC-19: approved_hash = sha256(to + subject + body)."""
-    payload = f"{recipient.strip().lower()}{subject.strip()}{body.strip()}".encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    """SEC-19: Canonical SHA-256 hash binding recipient, subject, and normalized body."""
+    canonical = json.dumps(
+        {
+            "body": body.replace("\r\n", "\n").strip(),
+            "subject": subject.strip(),
+            "to": recipient.strip().lower(),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _extract_numbers(text: str | None) -> set[str]:

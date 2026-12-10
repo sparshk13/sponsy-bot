@@ -15,6 +15,14 @@ from app.models import Target, User
 router = APIRouter(prefix="/api/export", tags=["export"])
 
 
+def _safe_csv_cell(value: object) -> str:
+    """Neutralize CSV formula injection (CWE-1236) by quoting leading formula triggers."""
+    text = "" if value is None else str(value)
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + text
+    return text
+
+
 @router.get("/tracker.csv")
 def export_tracker_csv(
     user: User = Depends(get_current_user),
@@ -70,21 +78,21 @@ def export_tracker_csv(
 
         writer.writerow(
             [
-                target.company.name if target.company else "",
-                target.company.domain if target.company else "",
-                target.campaign.name if target.campaign else "",
-                target.tier or "",
-                target.priority or "",
-                target.status,
-                target.owner.name if target.owner else "",
-                contact.name if contact and contact.name else "",
-                contact.email if contact and contact.email else "",
-                contact.role if contact and contact.role else "",
+                _safe_csv_cell(target.company.name if target.company else ""),
+                _safe_csv_cell(target.company.domain if target.company else ""),
+                _safe_csv_cell(target.campaign.name if target.campaign else ""),
+                _safe_csv_cell(target.tier or ""),
+                _safe_csv_cell(target.priority or ""),
+                _safe_csv_cell(target.status),
+                _safe_csv_cell(target.owner.name if target.owner else ""),
+                _safe_csv_cell(contact.name if contact and contact.name else ""),
+                _safe_csv_cell(contact.email if contact and contact.email else ""),
+                _safe_csv_cell(contact.role if contact and contact.role else ""),
                 target.last_contacted_at.isoformat() if target.last_contacted_at else "",
                 target.followup_count,
-                outcome.kind if outcome else "",
+                _safe_csv_cell(outcome.kind if outcome else ""),
                 outcome.amount_inr if outcome and outcome.amount_inr is not None else "",
-                outcome.description if outcome and outcome.description else "",
+                _safe_csv_cell(outcome.description if outcome and outcome.description else ""),
                 target.created_at.isoformat() if target.created_at else "",
             ]
         )

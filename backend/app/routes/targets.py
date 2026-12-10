@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.audit import log_audit
@@ -47,6 +48,7 @@ from app.schemas import (
 
 router = APIRouter(prefix="/api/targets", tags=["targets"])
 COOLDOWN_WINDOW = timedelta(days=90)
+MAX_CSV_BYTES = 2 * 1024 * 1024
 
 
 def check_cooldown(db: Session, company_id: int) -> bool:
@@ -166,8 +168,17 @@ def add_target(
             category=req.category.strip() if req.category else None,
         )
         db.add(company)
-        db.commit()
-        db.refresh(company)
+        try:
+            db.commit()
+            db.refresh(company)
+        except IntegrityError:
+            db.rollback()
+            company = db.scalar(select(Company).where(Company.domain == domain))
+            if not company:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Company conflict while saving.",
+                )
 
     # SEC-37: check duplicate target in campaign
     existing_target = db.scalar(
@@ -183,14 +194,26 @@ def add_target(
         )
 
     if req.contact_email or req.contact_name:
-        contact = Contact(
-            company_id=company.id,
-            name=req.contact_name.strip() if req.contact_name else None,
-            role=req.contact_role.strip() if req.contact_role else None,
-            email=req.contact_email.strip().lower() if req.contact_email else None,
-            source="manual",
+        email_val = req.contact_email.strip().lower() if req.contact_email else None
+        existing_contact = (
+            db.scalar(
+                select(Contact).where(
+                    Contact.company_id == company.id,
+                    Contact.email == email_val,
+                )
+            )
+            if email_val
+            else None
         )
-        db.add(contact)
+        if not existing_contact:
+            contact = Contact(
+                company_id=company.id,
+                name=req.contact_name.strip() if req.contact_name else None,
+                role=req.contact_role.strip() if req.contact_role else None,
+                email=email_val,
+                source="manual",
+            )
+            db.add(contact)
 
     target = Target(
         campaign_id=campaign.id,
@@ -198,7 +221,14 @@ def add_target(
         status="not_contacted",
     )
     db.add(target)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{company.name} is already a target in this campaign.",
+        )
     db.refresh(target)
 
     log_audit(db, user.id, "add_target", "targets", str(target.id), f"Added target {company.name}")
@@ -217,7 +247,13 @@ def import_csv(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found.")
 
     try:
-        content = file.file.read().decode("utf-8-sig")
+        raw_bytes = file.file.read(MAX_CSV_BYTES + 1)
+        if len(raw_bytes) > MAX_CSV_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="CSV file exceeds maximum allowed size of 2 MB.",
+            )
+        content = raw_bytes.decode("utf-8-sig")
     except (UnicodeDecodeError, AttributeError):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -315,8 +351,24 @@ def import_csv(
                 category=category or None,
             )
             db.add(company)
-            db.commit()
-            db.refresh(company)
+            try:
+                db.commit()
+                db.refresh(company)
+            except IntegrityError:
+                db.rollback()
+                company = db.scalar(select(Company).where(Company.domain == domain))
+                if not company:
+                    skipped_count += 1
+                    reports.append(
+                        CSVImportRowReport(
+                            row=row_index,
+                            name=raw_name,
+                            domain=domain,
+                            status="skipped",
+                            reason="Concurrent company creation conflict.",
+                        )
+                    )
+                    continue
 
         existing_target = db.scalar(
             select(Target).where(
@@ -338,14 +390,26 @@ def import_csv(
             continue
 
         if c_email or c_name:
-            contact = Contact(
-                company_id=company.id,
-                name=c_name or None,
-                role=c_role or None,
-                email=c_email.lower() if c_email else None,
-                source="csv",
+            c_email_clean = c_email.lower() if c_email else None
+            existing_contact = (
+                db.scalar(
+                    select(Contact).where(
+                        Contact.company_id == company.id,
+                        Contact.email == c_email_clean,
+                    )
+                )
+                if c_email_clean
+                else None
             )
-            db.add(contact)
+            if not existing_contact:
+                contact = Contact(
+                    company_id=company.id,
+                    name=c_name or None,
+                    role=c_role or None,
+                    email=c_email_clean,
+                    source="csv",
+                )
+                db.add(contact)
 
         target = Target(
             campaign_id=campaign.id,
@@ -353,7 +417,21 @@ def import_csv(
             status="not_contacted",
         )
         db.add(target)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            skipped_count += 1
+            reports.append(
+                CSVImportRowReport(
+                    row=row_index,
+                    name=raw_name,
+                    domain=domain,
+                    status="skipped",
+                    reason="Company already exists in this campaign.",
+                )
+            )
+            continue
 
         imported_names.append(raw_name)
         created_count += 1
@@ -411,49 +489,14 @@ def format_target_detail_response(db: Session, target: Target) -> TargetDetailRe
         )
         .order_by(Message.id.desc())
     )
-    draft_resp = (
-        MessageResponse(
-            id=draft.id,
-            target_id=draft.target_id,
-            contact_id=draft.contact_id,
-            direction=draft.direction,
-            kind=draft.kind,
-            subject=draft.subject,
-            body=draft.body,
-            status=draft.status,
-            facts_used=draft.facts_used if isinstance(draft.facts_used, list) else None,
-            approved_by=draft.approved_by,
-            approved_at=draft.approved_at,
-            approved_hash=draft.approved_hash,
-            created_at=draft.created_at,
-        )
-        if draft
-        else None
-    )
+    draft_resp = MessageResponse.model_validate(draft) if draft else None
 
     messages = list(
         db.scalars(
             select(Message).where(Message.target_id == target.id).order_by(Message.created_at.asc())
         ).all()
     )
-    thread_resp = [
-        MessageResponse(
-            id=m.id,
-            target_id=m.target_id,
-            contact_id=m.contact_id,
-            direction=m.direction,
-            kind=m.kind,
-            subject=m.subject,
-            body=m.body,
-            status=m.status,
-            facts_used=m.facts_used if isinstance(m.facts_used, list) else None,
-            approved_by=m.approved_by,
-            approved_at=m.approved_at,
-            approved_hash=m.approved_hash,
-            created_at=m.created_at,
-        )
-        for m in messages
-    ]
+    thread_resp = [MessageResponse.model_validate(m) for m in messages]
 
     outcomes_list = list(
         db.scalars(
@@ -626,7 +669,7 @@ def unlock_cooldown(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> TargetResponse:
-    target = db.get(Target, target_id)
+    target = db.scalar(select(Target).where(Target.id == target_id).with_for_update())
     if not target:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found.")
 
@@ -656,7 +699,7 @@ def reassign_target(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> TargetResponse:
-    target = db.get(Target, target_id)
+    target = db.scalar(select(Target).where(Target.id == target_id).with_for_update())
     if not target:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found.")
 
@@ -695,7 +738,7 @@ def update_target_status(
     db: Session = Depends(get_db),
 ) -> TargetResponse:
     """Organizer updates target status (e.g. meeting_booked, secured, etc.) (PRD R7, R8)."""
-    target = db.get(Target, target_id)
+    target = db.scalar(select(Target).where(Target.id == target_id).with_for_update())
     if not target:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found.")
 

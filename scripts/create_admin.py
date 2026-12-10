@@ -9,12 +9,11 @@ backend_dir = root_dir / "backend"
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
-from sqlalchemy import func, select
-
 from app.audit import log_audit
 from app.auth import hash_password
 from app.db import SessionLocal
 from app.models import User
+from sqlalchemy import func, select
 
 
 def create_admin(email: str, name: str, password: str) -> None:

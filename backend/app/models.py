@@ -15,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -147,6 +148,16 @@ class Contact(Base):
 
     company: Mapped["Company"] = relationship("Company", back_populates="contacts")
 
+    __table_args__ = (
+        Index(
+            "uq_contacts_company_email",
+            "company_id",
+            "email",
+            unique=True,
+            postgresql_where=text("email IS NOT NULL"),
+        ),
+    )
+
 
 class Target(Base):
     __tablename__ = "targets"
@@ -254,6 +265,13 @@ class Message(Base):
             "status IN ('draft', 'approved', 'sent', 'failed', 'discarded', 'received')",
             name="ck_messages_status",
         ),
+        Index(
+            "uq_messages_one_inflight_per_target",
+            "target_id",
+            unique=True,
+            postgresql_where=text("direction = 'out' AND status IN ('draft', 'approved')"),
+        ),
+        Index("ix_messages_out_sent_at", "direction", "status", "sent_at"),
     )
 
 
