@@ -6,6 +6,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, verify_csrf
@@ -173,7 +174,7 @@ def update_message(
     db: Session = Depends(get_db),
 ) -> MessageResponse:
     """Save an edit to a draft. If approved, voids approval and resets status to draft (SEC-19)."""
-    message = db.get(Message, message_id)
+    message = db.scalar(select(Message).where(Message.id == message_id).with_for_update())
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found.")
 
@@ -305,7 +306,7 @@ def discard_message(
     db: Session = Depends(get_db),
 ) -> MessageResponse:
     """Discard a draft message."""
-    message = db.get(Message, message_id)
+    message = db.scalar(select(Message).where(Message.id == message_id).with_for_update())
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found.")
 
@@ -458,6 +459,13 @@ def convert_suggested_reply(
         f"Created draft response to message {incoming.id} for target {incoming.target_id}.",
     )
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active draft or approved message already exists for this target.",
+        )
     db.refresh(draft)
     return MessageResponse.model_validate(draft)

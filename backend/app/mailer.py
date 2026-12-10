@@ -173,7 +173,7 @@ def send_message(
     if "\r" in subject_str or "\n" in subject_str:
         raise ValueError("Header injection detected: CR/LF in subject line")
 
-    # 3. Construct plain-text email with EmailMessage (SEC-21, SEC-22)
+    # 3. Construct plain-text email with EmailMessage and persist sending lease (SEC-21, SEC-22)
     email_msg = EmailMessage()
     email_msg["From"] = settings.smtp_from
     email_msg["To"] = recipient
@@ -182,6 +182,11 @@ def send_message(
     email_msg["Message-ID"] = msg_id
     email_msg["Date"] = formatdate(current_time.timestamp(), localtime=False)
     email_msg.set_content(body_str)
+
+    # Persist 'sending' lease and Message-ID before SMTP so a post-SMTP DB failure never re-sends
+    message.status = "sending"
+    message.message_id_header = msg_id
+    db.commit()
 
     # Attach brochure if present (Phase 8, G5)
     if message.attachment_id:

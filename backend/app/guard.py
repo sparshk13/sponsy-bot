@@ -51,8 +51,8 @@ def check_send_guard(db: Session, message_id: int, now: datetime | None = None) 
     if not message:
         return GuardResult(allowed=False, reason="Message not found")
 
-    # 3. Status is approved (a)
-    if message.status != "approved":
+    # 3. Status is approved (or sending when leased by a worker) (a)
+    if message.status not in ("approved", "sending"):
         return GuardResult(
             allowed=False,
             reason=f"Message status is '{message.status}', expected 'approved'",

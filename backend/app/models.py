@@ -262,7 +262,7 @@ class Message(Base):
     __table_args__ = (
         CheckConstraint("direction IN ('out', 'in')", name="ck_messages_direction"),
         CheckConstraint(
-            "status IN ('draft', 'approved', 'sent', 'failed', 'discarded', 'received')",
+            "status IN ('draft', 'approved', 'sending', 'sent', 'failed', 'discarded', 'received')",
             name="ck_messages_status",
         ),
         Index(

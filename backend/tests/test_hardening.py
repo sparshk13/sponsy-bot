@@ -404,6 +404,104 @@ def test_smtp_failure_marks_failed_and_preserves_target_state(
     assert target.last_contacted_at is None
 
 
+def test_rate_limiter_fails_closed_on_auth_db_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from app.security import is_rate_limited
+
+    def broken_get_db():
+        raise OperationalError("SELECT 1", {}, Exception("db down"))
+        yield  # pragma: no cover
+
+    monkeypatch.setattr("app.db.get_db", broken_get_db)
+    # Auth endpoints must fail closed (rate-limited) when DB is unavailable
+    assert is_rate_limited("198.51.100.5", "/api/login") is True
+    assert is_rate_limited("198.51.100.5", "/api/login/code") is True
+
+
+def test_trusted_proxy_cidr_and_exact_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import settings
+    from app.security import is_trusted_proxy
+
+    monkeypatch.setattr(settings, "trusted_proxies", "127.0.0.1,::1,172.18.0.0/16")
+    assert is_trusted_proxy("127.0.0.1") is True
+    assert is_trusted_proxy("172.18.0.5") is True
+    assert is_trusted_proxy("10.0.0.5") is False
+    assert is_trusted_proxy("198.51.100.1") is False
+
+
+def test_concurrent_send_queue_and_sending_lease_prevents_resends(
+    db: Session,
+    organizer_user: User,
+    test_campaign: Campaign,
+) -> None:
+    from app.send_job import process_send_queue
+
+    company = Company(name="Lease Corp", domain="leasecorp.com")
+    db.add(company)
+    db.flush()
+    contact = Contact(company_id=company.id, name="Pat", email="pat@leasecorp.com", is_valid=True)
+    db.add(contact)
+    db.flush()
+    target = Target(
+        campaign_id=test_campaign.id,
+        company_id=company.id,
+        owner_id=organizer_user.id,
+        status="not_contacted",
+    )
+    db.add(target)
+    db.flush()
+
+    now = utc_now().replace(hour=5, minute=0, second=0, microsecond=0)  # 10:30 IST
+    while now.weekday() >= 5:
+        now += timedelta(days=1)
+
+    msg = Message(
+        target_id=target.id,
+        contact_id=contact.id,
+        direction="out",
+        kind="first",
+        subject="Lease Subject",
+        body="Lease Body",
+        status="approved",
+        approved_by=organizer_user.id,
+        approved_at=now,
+        approved_hash=compute_approved_hash("pat@leasecorp.com", "Lease Subject", "Lease Body"),
+    )
+    db.add(msg)
+    db.commit()
+
+    transport = MagicMock()
+    assert process_send_queue(db, transport=transport, now=now, jitter_fn=lambda: 0) == 1
+    assert process_send_queue(db, transport=transport, now=now, jitter_fn=lambda: 0) == 0
+    assert transport.send_message.call_count == 1
+
+    # Simulate a message stuck in 'sending' after SMTP accepted it (DB commit failure)
+    msg2 = Message(
+        target_id=target.id,
+        contact_id=contact.id,
+        direction="out",
+        kind="followup",
+        subject="Stuck Sending",
+        body="Stuck Body",
+        status="sending",
+        message_id_header="<already-sent@club.org>",
+        approved_by=organizer_user.id,
+        approved_at=now,
+        approved_hash=compute_approved_hash("pat@leasecorp.com", "Stuck Sending", "Stuck Body"),
+    )
+    db.add(msg2)
+    db.commit()
+
+    assert (
+        process_send_queue(
+            db, transport=transport, now=now + timedelta(minutes=10), jitter_fn=lambda: 0
+        )
+        == 0
+    )
+    assert transport.send_message.call_count == 1
+
+
 def test_csv_import_rejects_oversized_file(
     client: TestClient,
     admin_user: User,

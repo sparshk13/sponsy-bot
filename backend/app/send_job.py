@@ -50,7 +50,7 @@ def process_send_queue(
             logger.info("Send paced: %.1fs elapsed, required gap %.1fs", elapsed, required_gap)
             return 0
 
-    # 2. Select oldest approved message with row lock (SEC-37, ARCHITECTURE 6)
+    # 2. Select oldest approved message with row lock and lease it atomically (SEC-37)
     stmt = (
         select(Message)
         .where(Message.direction == "out", Message.status == "approved")
@@ -62,6 +62,8 @@ def process_send_queue(
     if not message:
         return 0
 
+    message.status = "sending"
+    db.commit()
     message_id = message.id
     success = send_message(db, message_id, transport=transport, now=current_time)
     return 1 if success else 0

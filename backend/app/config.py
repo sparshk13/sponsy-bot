@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     followup_days: str = "4,5"
     brochures_upload_dir: str = "uploads/brochures"
     backup_age_recipient: str = ""
-    trusted_proxies: str = "127.0.0.1,::1,caddy"
+    trusted_proxies: str = "127.0.0.1,::1"
     api_rate_limit_per_minute: int = 120
     login_rate_limit_per_minute: int = 10
 

@@ -1,12 +1,18 @@
 """Security middleware enforcing SEC-15, SEC-39, and SEC-41."""
 
+import ipaddress
 import json
+import logging
 import os
+import socket
+import time
 from urllib.parse import urlparse
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 CSP_POLICY = (
     "default-src 'self'; "
@@ -32,9 +38,43 @@ def _get_header(headers: list[tuple[bytes, bytes]], key: bytes) -> str | None:
 
 
 def is_trusted_proxy(peer_ip: str) -> bool:
-    """Return True only if peer_ip is explicitly listed in trusted_proxies or loopback."""
-    trusted = {p.strip() for p in settings.trusted_proxies.split(",") if p.strip()}
-    return peer_ip in trusted or peer_ip in ("127.0.0.1", "::1")
+    """Return True if peer_ip matches an explicit IP, CIDR, or host in trusted_proxies."""
+    if peer_ip in ("127.0.0.1", "::1"):
+        return True
+    try:
+        peer_addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+
+    for entry in settings.trusted_proxies.split(","):
+        token = entry.strip()
+        if not token:
+            continue
+        try:
+            if peer_addr in ipaddress.ip_network(token, strict=False):
+                return True
+        except ValueError:
+            try:
+                resolved = socket.gethostbyname(token)
+                if peer_addr == ipaddress.ip_address(resolved):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _fallback_rate_limit(bucket_key: str, limit: int) -> bool:
+    """In-memory sliding-window fallback for non-auth routes if DB storage fails."""
+    now = time.time()
+    cutoff = now - 60.0
+    bucket = _IP_AUTH_REQUESTS if bucket_key.startswith("auth:") else _IP_API_REQUESTS
+    timestamps = [t for t in bucket.get(bucket_key, []) if t > cutoff]
+    if len(timestamps) >= limit:
+        bucket[bucket_key] = timestamps
+        return True
+    timestamps.append(now)
+    bucket[bucket_key] = timestamps
+    return False
 
 
 def get_client_ip_from_scope(scope: Scope, headers: list[tuple[bytes, bytes]]) -> str:
@@ -83,8 +123,12 @@ def _check_db_rate_limit(bucket_key: str, limit: int) -> bool:
         current_count = db.scalar(stmt) or 1
         db.commit()
         return current_count > limit
-    except SQLAlchemyError:
-        return False
+    except SQLAlchemyError as exc:
+        logger.error("Rate limit DB error for %s: %s", bucket_key, type(exc).__name__)
+        # Fail closed on sensitive auth endpoints; use in-memory fallback on general API
+        if bucket_key.startswith("auth:"):
+            return True
+        return _fallback_rate_limit(bucket_key, limit)
     finally:
         try:
             next(gen)
