@@ -14,6 +14,7 @@ from app.config import settings
 from app.db import get_db
 from app.models import LoginAttempt, User, utc_now
 from app.models import Session as SessionModel
+from app.security import is_trusted_proxy
 
 SESSION_COOKIE_NAME = "sponsy_session"
 IDLE_TIMEOUT = timedelta(hours=8)
@@ -44,8 +45,7 @@ def verify_password(password: str, password_hash: str) -> bool:
 
 def get_client_ip(request: Request) -> str:
     peer_ip = request.client.host if request.client else "127.0.0.1"
-    trusted = {p.strip() for p in settings.trusted_proxies.split(",") if p.strip()}
-    if peer_ip in trusted or peer_ip.startswith(("127.", "10.", "172.", "192.168.", "::1")):
+    if is_trusted_proxy(peer_ip):
         forwarded = request.headers.get("x-forwarded-for")
         if forwarded:
             return forwarded.split(",")[0].strip()

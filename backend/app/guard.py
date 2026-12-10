@@ -1,4 +1,4 @@
-"""Email safety guard checking all 8 invariant conditions before sending (SEC-19)."""
+"""Email safety guard checking all 9 invariant conditions before sending (SEC-19)."""
 
 import hmac
 from dataclasses import dataclass
@@ -22,7 +22,7 @@ class GuardResult:
 
 
 def check_send_guard(db: Session, message_id: int, now: datetime | None = None) -> GuardResult:
-    """Evaluate all eight SEC-19 invariants in one transaction. Any failure blocks send."""
+    """Evaluate all 9 invariants (8 SEC-19 checks + per-domain hourly cap) in one transaction."""
     current_time = now or datetime.now(timezone.utc)
     if current_time.tzinfo is None:
         current_time = current_time.replace(tzinfo=timezone.utc)

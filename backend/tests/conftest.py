@@ -27,6 +27,7 @@ from app.models import (
     LoginAttempt,
     Message,
     Outcome,
+    RateLimitBucket,
     Target,
     Template,
     User,
@@ -119,6 +120,7 @@ def db(engine) -> Generator[Session, None, None]:
     session.query(SessionModel).delete()
     session.query(AuditLog).delete()
     session.query(LoginAttempt).delete()
+    session.query(RateLimitBucket).delete()
     session.query(ApiUsage).delete()
     session.query(User).delete()
     session.commit()

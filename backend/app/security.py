@@ -2,7 +2,6 @@
 
 import json
 import os
-import time
 from urllib.parse import urlparse
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -32,54 +31,76 @@ def _get_header(headers: list[tuple[bytes, bytes]], key: bytes) -> str | None:
     return None
 
 
-def _is_trusted_proxy(peer_ip: str) -> bool:
+def is_trusted_proxy(peer_ip: str) -> bool:
+    """Return True only if peer_ip is explicitly listed in trusted_proxies or loopback."""
     trusted = {p.strip() for p in settings.trusted_proxies.split(",") if p.strip()}
-    if peer_ip in trusted:
-        return True
-    # Allow Docker bridge / loopback proxies (e.g. Caddy or Render internal proxy)
-    return peer_ip.startswith(("127.", "10.", "172.", "192.168.", "::1"))
+    return peer_ip in trusted or peer_ip in ("127.0.0.1", "::1")
 
 
 def get_client_ip_from_scope(scope: Scope, headers: list[tuple[bytes, bytes]]) -> str:
     """Extract real client IP taking trusted proxies into account (SEC-39)."""
     client = scope.get("client")
     peer_ip = client[0] if client else "127.0.0.1"
-    if _is_trusted_proxy(peer_ip):
+    if is_trusted_proxy(peer_ip):
         forwarded = _get_header(headers, b"x-forwarded-for")
         if forwarded:
             return forwarded.split(",")[0].strip()
     return peer_ip
 
 
-def _prune_rate_bucket(bucket: dict[str, list[float]], cutoff: float) -> None:
-    stale_keys = [k for k, ts in bucket.items() if not ts or ts[-1] <= cutoff]
-    for k in stale_keys:
-        del bucket[k]
+def _check_db_rate_limit(bucket_key: str, limit: int) -> bool:
+    """Atomically increment and check a 60s sliding-window bucket in PostgreSQL."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import case
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.db import get_db
+    from app.main import app
+    from app.models import RateLimitBucket
+
+    override = app.dependency_overrides.get(get_db)
+    gen = override() if override else get_db()
+    try:
+        db = next(gen)
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(seconds=60)
+        stmt = pg_insert(RateLimitBucket).values(key=bucket_key, window_start=now, count=1)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[RateLimitBucket.key],
+            set_={
+                "count": case(
+                    (RateLimitBucket.window_start < cutoff, 1),
+                    else_=RateLimitBucket.count + 1,
+                ),
+                "window_start": case(
+                    (RateLimitBucket.window_start < cutoff, now),
+                    else_=RateLimitBucket.window_start,
+                ),
+            },
+        ).returning(RateLimitBucket.count)
+        current_count = db.scalar(stmt) or 1
+        db.commit()
+        return current_count > limit
+    except SQLAlchemyError:
+        return False
+    finally:
+        try:
+            next(gen)
+        except StopIteration:
+            pass
 
 
 def is_rate_limited(ip: str, path: str) -> bool:
-    """Enforce per-IP rate limits for auth and general API (SEC-39)."""
-    now = time.time()
-    window = 60.0
-    cutoff = now - window
-
-    # 1. Auth rate limit (/api/login, /api/login/code)
+    """Enforce per-IP rate limits for auth and general API in PostgreSQL (SEC-39)."""
     if path in ("/api/login", "/api/login/code"):
-        _prune_rate_bucket(_IP_AUTH_REQUESTS, cutoff)
-        timestamps = _IP_AUTH_REQUESTS.setdefault(ip, [])
-        _IP_AUTH_REQUESTS[ip] = [t for t in timestamps if t > cutoff]
-        if len(_IP_AUTH_REQUESTS[ip]) >= settings.login_rate_limit_per_minute:
+        if _check_db_rate_limit(f"auth:{ip}", settings.login_rate_limit_per_minute):
             return True
-        _IP_AUTH_REQUESTS[ip].append(now)
 
-    # 2. General API rate limit (/api/*)
     if path.startswith("/api"):
-        _prune_rate_bucket(_IP_API_REQUESTS, cutoff)
-        timestamps = _IP_API_REQUESTS.setdefault(ip, [])
-        _IP_API_REQUESTS[ip] = [t for t in timestamps if t > cutoff]
-        if len(_IP_API_REQUESTS[ip]) >= settings.api_rate_limit_per_minute:
+        if _check_db_rate_limit(f"api:{ip}", settings.api_rate_limit_per_minute):
             return True
-        _IP_API_REQUESTS[ip].append(now)
 
     return False
 
@@ -153,7 +174,7 @@ class SecurityHeadersMiddleware:
             client = scope.get("client")
             peer_ip = client[0] if client else "127.0.0.1"
             host = _get_header(headers, b"host")
-            if _is_trusted_proxy(peer_ip):
+            if is_trusted_proxy(peer_ip):
                 host = _get_header(headers, b"x-forwarded-host") or host
             if not validate_host_header(host):
                 await send_error_response(send, 400, "Invalid Host header")

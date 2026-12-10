@@ -351,6 +351,59 @@ def test_edit_and_discard_refused_for_sent_message(
     assert discard_resp.status_code == 400
 
 
+def test_smtp_failure_marks_failed_and_preserves_target_state(
+    db: Session,
+    organizer_user: User,
+    test_campaign: Campaign,
+) -> None:
+    from app.mailer import send_message
+
+    company = Company(name="FailSMTP Corp", domain="failsmtp.com")
+    db.add(company)
+    db.flush()
+    contact = Contact(company_id=company.id, name="Sam", email="sam@failsmtp.com", is_valid=True)
+    db.add(contact)
+    db.flush()
+    target = Target(
+        campaign_id=test_campaign.id,
+        company_id=company.id,
+        owner_id=organizer_user.id,
+        status="not_contacted",
+    )
+    db.add(target)
+    db.flush()
+
+    now = utc_now().replace(hour=5, minute=0, second=0, microsecond=0)  # 10:30 IST
+    while now.weekday() >= 5:
+        now += timedelta(days=1)
+
+    msg = Message(
+        target_id=target.id,
+        contact_id=contact.id,
+        direction="out",
+        kind="first",
+        subject="Hello",
+        body="Body text",
+        status="approved",
+        approved_by=organizer_user.id,
+        approved_at=now,
+        approved_hash=compute_approved_hash("sam@failsmtp.com", "Hello", "Body text"),
+    )
+    db.add(msg)
+    db.commit()
+
+    failing_transport = MagicMock()
+    failing_transport.send_message.side_effect = OSError("SMTP connection reset")
+
+    sent = send_message(db, msg.id, transport=failing_transport, now=now)
+    assert sent is False
+    db.refresh(msg)
+    db.refresh(target)
+    assert msg.status == "failed"
+    assert target.status == "not_contacted"
+    assert target.last_contacted_at is None
+
+
 def test_csv_import_rejects_oversized_file(
     client: TestClient,
     admin_user: User,
